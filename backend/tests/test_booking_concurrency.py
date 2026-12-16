@@ -1,54 +1,26 @@
-"""Many people reserving the same dates at the same moment, against a real MongoDB.
+"""Many people reserving the same dates at the same moment.
 
-mongomock cannot answer this. It runs inside the test process and says nothing about whether
-MongoDB applies the conditional update atomically, which is the whole defence against double
-booking. So these tests need a server:
+Every caller waits at a barrier and they are all released together, each with its own HTTP
+client and its own database connection, so the inserts really do overlap in time.
 
-    docker run -d -p 27017:27017 mongo:7
-    LODGEZILLA_TEST_MONGO_URI=mongodb://localhost:27017 pytest tests/test_booking_concurrency.py
-
-They are skipped when the variable is not set. CI sets it with a MongoDB service container.
-
-The first test is a control. It runs the old behaviour (an unconditional push) through the same
-harness and expects it to double-book. If that ever stops happening, the harness is no longer
-racing anything and the tests after it prove nothing.
+The first test is a control. It runs the obvious implementation, check for an overlap and then
+insert, through the same harness against a table without the exclusion constraint, and expects
+it to double book. If it ever stops doing that, the harness is no longer racing anything and the
+tests after it prove nothing.
 """
-import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 
-# conftest replaces pymongo.MongoClient with mongomock's, but not this module's own name for it
-from pymongo.mongo_client import MongoClient as RealMongoClient
+from app.db import engine
+from app.main import app
 
-from .conftest import TEST_USER_ID, TEST_USER_NAME
-
-MONGO_URI = os.environ.get("LODGEZILLA_TEST_MONGO_URI")
-pytestmark = pytest.mark.skipif(
-    not MONGO_URI, reason="set LODGEZILLA_TEST_MONGO_URI to run against a real MongoDB"
-)
+from .conftest import add_listing, bookings_of
 
 CALLERS = 24
 ROUNDS = 15
-
-
-@pytest.fixture
-def real_collections(monkeypatch):
-    client = RealMongoClient(MONGO_URI, serverSelectionTimeoutMS=3000)
-    database = client["lodgezilla_concurrency_test"]
-    listings, users = database["listings"], database["users"]
-    listings.drop()
-    users.drop()
-    users.insert_one(
-        {"user_id": TEST_USER_ID, "name": TEST_USER_NAME, "userType": "host", "trips": {}}
-    )
-    monkeypatch.setattr("app.routes.bookings.listing_collection", listings)
-    monkeypatch.setattr("app.routes.bookings.user_collection", users)
-    yield listings
-    client.drop_database("lodgezilla_concurrency_test")
-    client.close()
 
 
 def _race(callers, work):
@@ -64,8 +36,6 @@ def _race(callers, work):
 
 
 def _reserve(property_id, start, end, headers):
-    from app.main import app
-
     client = TestClient(app)  # one per thread, they are not meant to be shared
     response = client.post(
         f"/api/bookings/reserve/{property_id}",
@@ -75,32 +45,54 @@ def _reserve(property_id, start, end, headers):
     return response.status_code
 
 
-def test_control_an_unconditional_push_double_books(real_collections):
-    """The old behaviour. Every caller is told yes."""
-    doubled = 0
+def test_control_check_then_insert_double_books():
+    """The race the exclusion constraint exists to close."""
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE unguarded_bookings (property_id bigint NOT NULL, stay daterange NOT NULL)"
+        )
+    # Open the pool's connections first, so the first round is not serialized by connecting.
+    _race(CALLERS, lambda i: engine.connect().close())
+    try:
+        doubled = 0
+        for round_number in range(ROUNDS):
+
+            def check_then_insert(i, property_id=round_number):
+                with engine.begin() as connection:
+                    taken = connection.execute(
+                        text(
+                            "SELECT EXISTS (SELECT 1 FROM unguarded_bookings WHERE property_id = :p"
+                            " AND stay && daterange('2031-01-01', '2031-01-05'))"
+                        ),
+                        {"p": property_id},
+                    ).scalar_one()
+                    if not taken:
+                        connection.execute(
+                            text(
+                                "INSERT INTO unguarded_bookings"
+                                " VALUES (:p, daterange('2031-01-01', '2031-01-05'))"
+                            ),
+                            {"p": property_id},
+                        )
+
+            _race(CALLERS, check_then_insert)
+            with engine.connect() as connection:
+                stored = connection.execute(
+                    text("SELECT count(*) FROM unguarded_bookings WHERE property_id = :p"),
+                    {"p": round_number},
+                ).scalar_one()
+            if stored > 1:
+                doubled += 1
+        print(f"check-then-insert double booked in {doubled} of {ROUNDS} rounds")
+        assert doubled >= 1
+    finally:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP TABLE unguarded_bookings")
+
+
+def test_exactly_one_of_many_simultaneous_reservations_wins(auth_headers):
     for round_number in range(ROUNDS):
-        property_id = 40000 + round_number
-        real_collections.insert_one({"property_id": property_id, "booking_history": []})
-
-        def old_reserve(i):
-            entry = {"user_id": i, "start_date": "2031-01-01", "end_date": "2031-01-05"}
-            real_collections.find_one_and_update(
-                {"property_id": property_id}, {"$push": {"booking_history": entry}}
-            )
-
-        _race(CALLERS, old_reserve)
-        history = real_collections.find_one({"property_id": property_id})["booking_history"]
-        if len(history) > 1:
-            doubled += 1
-    assert doubled == ROUNDS
-
-
-def test_exactly_one_of_many_simultaneous_reservations_wins(real_collections, auth_headers):
-    for round_number in range(ROUNDS):
-        property_id = 41000 + round_number
-        # alternate the two stored shapes of an empty history, so both go through the same path
-        empty = [] if round_number % 2 else None
-        real_collections.insert_one({"property_id": property_id, "booking_history": empty})
+        property_id = add_listing()
 
         codes = _race(
             CALLERS, lambda i: _reserve(property_id, "2031-01-01", "2031-01-05", auth_headers)
@@ -108,13 +100,11 @@ def test_exactly_one_of_many_simultaneous_reservations_wins(real_collections, au
 
         assert codes.count(200) == 1, f"round {round_number}: {sorted(codes)}"
         assert codes.count(409) == CALLERS - 1, f"round {round_number}: {sorted(codes)}"
-        history = real_collections.find_one({"property_id": property_id})["booking_history"]
-        assert len(history) == 1
+        assert bookings_of(property_id) == [("2031-01-01", "2031-01-05")]
 
 
-def test_different_overlapping_ranges_still_allow_no_overlap(real_collections, auth_headers):
-    property_id = 42000
-    real_collections.insert_one({"property_id": property_id, "booking_history": []})
+def test_different_overlapping_ranges_still_allow_no_overlap(auth_headers):
+    property_id = add_listing()
     ranges = [
         ("2031-02-01", "2031-02-05"),
         ("2031-02-04", "2031-02-09"),
@@ -122,23 +112,19 @@ def test_different_overlapping_ranges_still_allow_no_overlap(real_collections, a
         ("2031-01-30", "2031-02-02"),
     ]
 
-    def reserve(i):
-        start, end = ranges[i % len(ranges)]
-        return _reserve(property_id, start, end, auth_headers)
+    codes = _race(CALLERS, lambda i: _reserve(property_id, *ranges[i % len(ranges)], auth_headers))
 
-    codes = _race(CALLERS, reserve)
-
-    # whichever got in first, nothing in the history may overlap anything else in it
-    history = real_collections.find_one({"property_id": property_id})["booking_history"]
-    assert codes.count(200) == len(history) >= 1
-    for i, a in enumerate(history):
-        for b in history[i + 1 :]:
-            assert not (a["start_date"] < b["end_date"] and a["end_date"] > b["start_date"]), (a, b)
+    # whichever got in first, nothing stored may overlap anything else stored
+    stored = bookings_of(property_id)
+    assert codes.count(200) == len(stored) >= 1
+    assert codes.count(409) == CALLERS - len(stored)
+    for i, (a_start, a_end) in enumerate(stored):
+        for b_start, b_end in stored[i + 1 :]:
+            assert not (a_start < b_end and a_end > b_start), stored
 
 
-def test_non_overlapping_reservations_all_succeed_together(real_collections, auth_headers):
-    property_id = 43000
-    real_collections.insert_one({"property_id": property_id, "booking_history": []})
+def test_non_overlapping_reservations_all_succeed_together(auth_headers):
+    property_id = add_listing()
 
     codes = _race(
         12,
@@ -148,4 +134,4 @@ def test_non_overlapping_reservations_all_succeed_together(real_collections, aut
     )
 
     assert codes == [200] * 12
-    assert len(real_collections.find_one({"property_id": property_id})["booking_history"]) == 12
+    assert len(bookings_of(property_id)) == 12

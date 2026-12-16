@@ -1,90 +1,124 @@
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import Response
-from bson.json_util import dumps
+from typing import Optional
 
-from ..db import listing_collection, push_to_redis
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from ..db import get_session, push_to_redis
 from ..model.listing import Property
+from ..model.tables import ListingRow
 from .auth import get_current_user
 
 router = APIRouter()
 
+# Fields a host may change. property_id and host are not among them: the id is the database's,
+# and handing a listing to another host is not something an update should do.
+_EDITABLE = ("title", "rating", "summary", "price", "location")
 
-def _serialize(listings):
-    """Return listings as a normal JSON array body.
 
-    bson.json_util.dumps (not plain json.dumps) is what actually matters here
-    - it knows how to encode BSON types a raw pymongo document can still carry
-    (datetimes, Decimal128, etc.) even though _id is stringified above.
-    Passing its output through JSONResponse used to double-encode it: JSONResponse
-    itself calls json.dumps on whatever `content` is, so a Python str got
-    wrapped in JSON-string quoting on top of the JSON dumps() had already
-    produced, and the frontend had to JSON.parse the response body a second
-    time to undo it. Response with an explicit media_type sends dumps()'s
-    bytes as-is, so the wire format is just the array - one parse, not two.
-    """
-    for listing in listings:
-        listing["_id"] = str(listing["_id"])
-    return Response(content=dumps(listings), media_type="application/json")
+def _to_dict(row: ListingRow) -> dict:
+    return {
+        "property_id": row.property_id,
+        "title": row.title,
+        "rating": row.rating,
+        "summary": row.summary,
+        "price": row.price,
+        "location": row.location,
+        "host": row.host,
+    }
 
 
 @router.get("/list")
-async def get_listings():
-    listings = list(listing_collection.find())
-    push_to_redis("Listed {} properties".format(len(listings)))
-    return _serialize(listings)
+def get_listings(
+    after: Optional[int] = Query(None, description="Last property_id of the previous page"),
+    limit: int = Query(50, ge=1, le=200),
+    session: Session = Depends(get_session),
+):
+    """One page of listings, in property_id order.
+
+    Keyset pagination: each page starts after the last id of the one before, so the database
+    seeks straight to it through the primary key index. OFFSET would read and throw away every
+    earlier row, which gets slower the further in you page.
+    """
+    query = select(ListingRow).order_by(ListingRow.property_id).limit(limit)
+    if after is not None:
+        query = query.where(ListingRow.property_id > after)
+    rows = session.scalars(query).all()
+
+    push_to_redis("Listed {} properties".format(len(rows)))
+    # A short page is the last one. A full page may or may not be, and the next request says.
+    next_after = rows[-1].property_id if len(rows) == limit else None
+    return {"items": [_to_dict(row) for row in rows], "next_after": next_after}
 
 
 @router.get("/list/{user_id}")
-async def get_listings_for_host(user_id: int):
-    listings = list(listing_collection.find({"host": user_id}))
-    push_to_redis("Listed {} properties for host {}".format(len(listings), user_id))
-    return _serialize(listings)
+def get_listings_for_host(user_id: int, session: Session = Depends(get_session)):
+    rows = session.scalars(
+        select(ListingRow).where(ListingRow.host == user_id).order_by(ListingRow.property_id)
+    ).all()
+    push_to_redis("Listed {} properties for host {}".format(len(rows), user_id))
+    return [_to_dict(row) for row in rows]
 
 
 @router.post("/add", response_model=Property)
-async def create_item(listing: Property, current_user: str = Depends(get_current_user)):
-    result = listing_collection.insert_one(listing.dict())
-    push_to_redis("Inserted result id {}".format(result.inserted_id))
-    return {**listing.dict(), "id": str(result.inserted_id)}
+def create_item(
+    listing: Property,
+    current_user: str = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    row = ListingRow(
+        host=int(current_user), **listing.model_dump(include=set(_EDITABLE))
+    )
+    session.add(row)
+    try:
+        session.commit()
+    except IntegrityError:
+        # listings_host_fkey: a valid token whose account has since been deleted
+        session.rollback()
+        raise HTTPException(status_code=404, detail="User not found")
+    push_to_redis("Inserted property id {}".format(row.property_id))
+    return _to_dict(row)
 
 
-def _assert_owner(existing_data: dict, current_user: str) -> None:
-    """Only the host who owns a listing may change or remove it.
+def _owned_listing(session: Session, property_id: int, current_user: str) -> ListingRow:
+    """The listing, if it exists and the caller is its host. 404 or 403 otherwise.
 
-    current_user is the JWT subject, a string (see auth.py's create_jwt_token,
-    which stringifies sub); host is stored as an int, so the comparison
-    normalizes both to str rather than assuming one side's type.
+    current_user is the JWT subject, a string (create_jwt_token stringifies sub), and host is a
+    bigint, so both sides are compared as strings.
     """
-    if str(existing_data.get("host")) != str(current_user):
+    row = session.get(ListingRow, property_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Property not found")
+    if str(row.host) != str(current_user):
         raise HTTPException(status_code=403, detail="Not the owner of this property")
+    return row
 
 
 @router.put("/update/{property_id}", response_model=Property)
-async def update_property(
+def update_property(
     property_id: int,
     updated_data: Property,
     current_user: str = Depends(get_current_user),
+    session: Session = Depends(get_session),
 ):
-    existing_data = listing_collection.find_one({"property_id": property_id})
-    if existing_data is None:
-        raise HTTPException(status_code=404, detail="Property not found")
-    _assert_owner(existing_data, current_user)
-
-    merged_data = {**existing_data, **updated_data.dict(exclude_unset=True)}
-    listing_collection.update_one({"property_id": property_id}, {"$set": merged_data})
+    row = _owned_listing(session, property_id, current_user)
+    for field, value in updated_data.model_dump(exclude_unset=True, include=set(_EDITABLE)).items():
+        setattr(row, field, value)
+    session.commit()
     push_to_redis("Updated property id {}".format(property_id))
-    return merged_data
+    return _to_dict(row)
 
 
 @router.delete("/delete/{property_id}")
-async def delete_property(
-    property_id: int, current_user: str = Depends(get_current_user)
+def delete_property(
+    property_id: int,
+    current_user: str = Depends(get_current_user),
+    session: Session = Depends(get_session),
 ):
-    existing_data = listing_collection.find_one({"property_id": property_id})
-    if existing_data is None:
-        raise HTTPException(status_code=404, detail="Property not found")
-    _assert_owner(existing_data, current_user)
-
-    listing_collection.delete_one({"property_id": property_id})
+    row = _owned_listing(session, property_id, current_user)
+    # Its bookings and reviews go with it (ON DELETE CASCADE).
+    session.delete(row)
+    session.commit()
     push_to_redis("Deleted property id {}".format(property_id))
     return {"status": "success", "message": "Property deleted successfully"}

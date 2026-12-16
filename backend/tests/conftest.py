@@ -1,59 +1,89 @@
-"""Shared fixtures.
+"""Shared fixtures. The tests run against a real Postgres.
 
-These used to be integration tests against a real, manually-seeded MongoDB:
-a broken login endpoint made every test SKIP rather than fail, which is
-exactly the kind of thing a CI gate must not do (a real regression would
-still show green). mongomock replaces that with an in-memory MongoDB the
-test process owns end to end, so the suite runs the same way on a laptop
-with no services running as it does in CI.
+There is no in-memory stand-in for Postgres that has date ranges and exclusion constraints, and
+those are what keep the app from double booking, so a fake would test the wrong thing. Point
+LODGEZILLA_TEST_DATABASE_URL at an empty database whose name contains "test":
 
-pymongo.MongoClient and redis.StrictRedis are both patched before app.db (and
-everything that imports it) is ever imported, so its module-level client
-constructions transparently get the fakes instead. app/db.py itself is not
-touched: the fakes are injected at the boundary, not built into production
-code. Redis specifically matters for test speed, not just isolation: with no
-real Redis running, every push_to_redis call was retrying a refused
-connection before giving up, which is what made the previous, live-service
-version of this suite take minutes instead of seconds.
+    docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17
+    docker exec <container> createdb -U postgres lodgezilla_test
+    export LODGEZILLA_TEST_DATABASE_URL=\
+        postgresql+psycopg://postgres:postgres@localhost:5432/lodgezilla_test
+    pytest
+
+The schema is dropped and rebuilt from the migrations at the start of every run, and every table
+is emptied before every test. CI runs the same thing against a Postgres service container.
+
+Redis is still faked (fakeredis): it only carries the activity log, and with no Redis running
+every push would retry a refused connection.
 """
 from __future__ import annotations
 
-import fakeredis
-import mongomock
-import pymongo
-import redis
+import os
+from pathlib import Path
 
-pymongo.MongoClient = mongomock.MongoClient
+import fakeredis
+import pytest
+import redis
+from sqlalchemy.engine import make_url
+
+TEST_DATABASE_URL = os.environ.get("LODGEZILLA_TEST_DATABASE_URL")
+if not TEST_DATABASE_URL:
+    # Fail, do not skip. A suite that skips when its database is missing looks green in CI.
+    raise pytest.UsageError(
+        "Set LODGEZILLA_TEST_DATABASE_URL to an empty Postgres database (see tests/conftest.py)"
+    )
+if "test" not in (make_url(TEST_DATABASE_URL).database or ""):
+    raise pytest.UsageError("Refusing to run: the test database's name must contain 'test'")
+
+# Before app.db is imported, so its engine and Redis client are built from these.
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+# Room for the concurrency tests, which hold 24 connections at once.
+os.environ.setdefault("DB_POOL_SIZE", "30")
 redis.StrictRedis = fakeredis.FakeStrictRedis
 
-import pytest  # noqa: E402
+from alembic import command  # noqa: E402
+from alembic.config import Config  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import text  # noqa: E402
 
-from app.db import user_collection  # noqa: E402
+from app.db import engine  # noqa: E402
 from app.main import app  # noqa: E402
 
 TEST_USER_ID = 1
 TEST_USER_NAME = "test_user"
 TEST_USER_PASSWORD = "correct horse battery staple"
 
+_BACKEND_DIR = Path(__file__).resolve().parents[1]
+
 
 @pytest.fixture(scope="session", autouse=True)
-def seed_user():
-    """One known account, seeded with a plaintext password on purpose.
+def schema():
+    """A fresh schema built by the real migrations, so the tests also prove the migrations run."""
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+    config = Config(str(_BACKEND_DIR / "alembic.ini"))
+    config.set_main_option("script_location", str(_BACKEND_DIR / "migrations"))
+    command.upgrade(config, "head")
+    yield
+    engine.dispose()
 
-    Plaintext, not pre-hashed: the first successful login is what exercises
-    the lazy migration to Argon2 in auth.get_user, the same path a real
-    leftover account from before that change would take.
+
+@pytest.fixture(autouse=True)
+def seed_user(schema):
+    """Empty every table, then add one known account.
+
+    Its password is stored as plaintext on purpose: the first login then goes through the lazy
+    upgrade to Argon2 in auth.get_user, the path a leftover seed account would take. RESTART
+    IDENTITY makes it user_id 1 in every test.
     """
-    user_collection.insert_one(
-        {
-            "user_id": TEST_USER_ID,
-            "name": TEST_USER_NAME,
-            "password": TEST_USER_PASSWORD,
-            "userType": "host",
-            "trips": {},
-        }
-    )
+    with engine.begin() as connection:
+        connection.execute(
+            text("TRUNCATE reviews, bookings, listings, users RESTART IDENTITY CASCADE")
+        )
+        connection.execute(
+            text("INSERT INTO users (name, password, user_type) VALUES (:n, :p, 'host')"),
+            {"n": TEST_USER_NAME, "p": TEST_USER_PASSWORD},
+        )
 
 
 @pytest.fixture(scope="session")
@@ -61,7 +91,7 @@ def client():
     return TestClient(app)
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def access_token(client, seed_user):
     response = client.post(
         "/api/auth/token", json={"name": TEST_USER_NAME, "password": TEST_USER_PASSWORD}
@@ -70,6 +100,56 @@ def access_token(client, seed_user):
     return response.json()["access_token"]
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def auth_headers(access_token):
     return {"Authorization": f"Bearer {access_token}"}
+
+
+def add_user(name: str, user_type: str = "host") -> int:
+    """Insert another account straight into the database and return its user_id."""
+    with engine.begin() as connection:
+        return connection.execute(
+            text(
+                "INSERT INTO users (name, password, user_type) VALUES (:n, 'x', :t)"
+                " RETURNING user_id"
+            ),
+            {"n": name, "t": user_type},
+        ).scalar_one()
+
+
+def add_listing(host: int = TEST_USER_ID, location: str = "TestLocation", **fields) -> int:
+    """Insert a listing straight into the database and return its property_id."""
+    row = {"title": "Test", "rating": 4.5, "summary": "s", "price": 100, **fields}
+    with engine.begin() as connection:
+        return connection.execute(
+            text(
+                "INSERT INTO listings (host, location, title, rating, summary, price)"
+                " VALUES (:host, :location, :title, :rating, :summary, :price)"
+                " RETURNING property_id"
+            ),
+            {"host": host, "location": location, **row},
+        ).scalar_one()
+
+
+def add_booking(property_id: int, start: str, end: str, user_id: int = TEST_USER_ID) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO bookings (property_id, user_id, stay)"
+                " VALUES (:p, :u, daterange(CAST(:s AS date), CAST(:e AS date)))"
+            ),
+            {"p": property_id, "u": user_id, "s": start, "e": end},
+        )
+
+
+def bookings_of(property_id: int) -> list[tuple[str, str]]:
+    """(check-in, check-out) of every booking of a listing, in date order."""
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT lower(stay), upper(stay) FROM bookings WHERE property_id = :p"
+                " ORDER BY lower(stay)"
+            ),
+            {"p": property_id},
+        ).all()
+    return [(start.isoformat(), end.isoformat()) for start, end in rows]

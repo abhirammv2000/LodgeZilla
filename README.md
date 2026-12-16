@@ -3,7 +3,7 @@
 A short-term lodging marketplace. Hosts list properties, tourists search them by
 destination and date range and reserve the ones that are free.
 
-The stack is a FastAPI backend over MongoDB, a Create React App frontend, and a
+The stack is a FastAPI backend over PostgreSQL, a Create React App frontend, and a
 Redis queue that carries an activity log to a worker. Kubernetes manifests for
 the whole thing live in [deployments/](deployments/).
 
@@ -12,7 +12,7 @@ the whole thing live in [deployments/](deployments/).
 ## Architecture
 
 ```
-  React UI  ──HTTP/JWT──▶  FastAPI  ──▶  MongoDB   (listings + users)
+  React UI  ──HTTP/JWT──▶  FastAPI  ──▶  PostgreSQL (users, listings, bookings, reviews)
  (port 3000)                (8000)   │
                                      └──▶  Redis   ──▶  consume_redis worker
                                           (queue)        (activity log)
@@ -21,10 +21,14 @@ the whole thing live in [deployments/](deployments/).
 - **Auth**: `POST /api/auth/token` returns a 30-minute HS256 JWT. The token's
   `sub` is the user id and its `userType` claim (`host` or `tourist`) decides
   which page the UI routes to after login.
-- **Listings**: CRUD over property documents. Every write is authenticated.
-- **Bookings**: search excludes any property whose `booking_history` overlaps
-  the requested dates; reserving appends to that history and records the trip on
-  the user.
+- **Listings**: CRUD over the `listings` table. Every write is authenticated,
+  a new listing belongs to whoever is logged in, and only its host can change or
+  delete it.
+- **Bookings**: one row per stay, with the dates as a Postgres `daterange`.
+  Search returns listings with no booking overlapping the requested dates, and
+  an exclusion constraint makes it impossible to store two overlapping bookings
+  of one listing (see [Double booking](#double-booking)).
+- **Schema**: Alembic migrations in [backend/migrations/](backend/migrations/).
 - **Redis**: every request pushes a one-line activity message onto a list that
   [backend/app/util/consume_redis.py](backend/app/util/consume_redis.py) drains.
   It is a side channel: if Redis is unreachable the request still succeeds and a
@@ -36,7 +40,7 @@ the whole thing live in [deployments/](deployments/).
 
 - Python 3.11
 - Node 20
-- MongoDB (local `mongod` or an Atlas cluster)
+- PostgreSQL 13 or newer (the `btree_gist` extension ships with it)
 - Redis (optional, the API runs without it)
 
 ---
@@ -51,10 +55,14 @@ python -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activa
 pip install -r requirements.txt
 
 cp .env.example .env        # then edit it, see Configuration below
+alembic upgrade head        # create or update the schema
 python run.py               # http://localhost:8000
 ```
 
 Interactive API docs are served at <http://localhost:8000/docs>.
+
+Or run everything at once (Postgres, Redis, API, UI) with `docker-compose up --build`.
+The API container applies the migrations before it starts.
 
 ### Frontend
 
@@ -83,7 +91,8 @@ secret in source. See `backend/.env.example` and `frontend/.env.example`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `MONGO_URI` | `mongodb://localhost:27017` | MongoDB connection string |
+| `DATABASE_URL` | `postgresql+psycopg://postgres:postgres@localhost:5432/lodgezilla` | Postgres connection string (SQLAlchemy URL) |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | `5` / `10` | Connections each API process keeps, and how many more it may open |
 | `JWT_SECRET_KEY` | `dev-only-insecure-secret` | Token signing key, **must** be overridden outside development |
 | `JWT_ALGORITHM` | `HS256` | Token signing algorithm |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Token lifetime |
@@ -93,10 +102,6 @@ secret in source. See `backend/.env.example` and `frontend/.env.example`.
 | `LOG_LEVEL` | `INFO` | `DEBUG` … `CRITICAL` |
 | `LOG_FILE` | unset (stdout) | Log destination |
 | `PORT` | `8000` | Port uvicorn binds |
-
-Database and collection names are not environment variables; they live in
-[mongo_config.json](backend/app/config/mongo_config.json) so the API and the
-ingest script cannot drift apart.
 
 ### Frontend
 
@@ -115,13 +120,18 @@ city exports, already checked in under `backend/app/data/`:
 
 ```bash
 cd backend
+alembic upgrade head
 python clean_and_ingest_data.py
 ```
 
 This cleans the CSVs (strips HTML from descriptions, pulls the star rating out
-of the listing name, demojizes review text), inserts listings and reviewers,
-then randomly assigns each user a `host`/`tourist` role and gives every property
-a host.
+of the listing name, demojizes review text), makes every reviewer an account
+with a random `host`/`tourist` role, gives every listing a random host, and
+loads users, listings and reviews. The Dallas files make 171,881 users, 5,604
+listings and 199,896 reviews, in about 3.5 minutes on a laptop, most of it
+HTML cleaning. Airbnb ids are up to 18 digits, so they are read as text and
+kept exact, and the id sequences are moved past them so new sign-ups and
+listings do not collide with seeded ids.
 
 Two details worth knowing:
 
@@ -129,52 +139,69 @@ Two details worth knowing:
   The Denver files are prefixed with `!`, so they are **skipped**; rename them to
   load Denver too.
 - Reviewer accounts get randomly generated passwords that are printed nowhere.
-  Create your own account through the UI's Sign Up form to log in.
+  Create your own account through the UI's Sign Up form to log in. Their names
+  carry the reviewer id (`Jamie (3451801)`) because names are unique: login
+  looks an account up by name.
 
 ---
 
 ## Tests
 
+The tests run against a real Postgres, because the rule that stops double
+booking lives in the database and an in-memory stand-in would not have it.
+Point `LODGEZILLA_TEST_DATABASE_URL` at an empty database whose name contains
+`test` (the suite refuses any other name, since it drops the schema):
+
 ```bash
+docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=lodgezilla_test postgres:17
 cd backend
-pytest
+LODGEZILLA_TEST_DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/lodgezilla_test pytest
 ```
 
-39 tests need no external services: `conftest.py` swaps in `mongomock`
-and `fakeredis` before the app is imported, so they run the same way
-locally with nothing running as they do in CI. Four more tests race 24
-simultaneous reservations against a real MongoDB and are skipped unless you
-set `LODGEZILLA_TEST_MONGO_URI` (see [Double booking](#double-booking)). It used to need a real, hand-
-seeded MongoDB and would silently *skip* instead of fail if login didn't
-work, which is exactly the kind of thing that lets a real regression through
-a CI gate looking green; that dependency is gone now.
+57 tests. The schema is built by the real migrations at the start of each run,
+so the tests also prove the migrations work, and every table is emptied before
+every test. If the variable is not set the suite fails instead of skipping, so
+a missing database can never look green. Redis is still faked (`fakeredis`).
+CI runs the same suite against a Postgres service container.
 
 ### Double booking
 
-`POST /bookings/reserve/{id}` used to push a booking without looking at the
-existing ones, so the same dates could be sold twice, even one request after
-the other. It also failed with a 500 on any listing created through the API,
-because those have `booking_history: null` and MongoDB cannot `$push` onto
-null. Both are fixed, and the dates are now checked (`YYYY-MM-DD`, end not
-before start, otherwise 422).
+A booking is a row with a `daterange`, `[check-in, check-out)`, so a stay that
+ends on the 5th and one that starts on the 5th do not overlap. The table has
+an exclusion constraint:
 
-The check and the write are one `find_one_and_update` whose filter only
-matches a listing with no overlapping booking, so two requests cannot both
-pass the check. An overlap answers 409. The handler is also a plain `def`
-now, so FastAPI runs it on a worker thread and a database call no longer
-blocks the event loop.
-
-mongomock cannot say whether MongoDB really applies that update atomically, so
-the race tests need a server:
-
-```bash
-docker run -d -p 27017:27017 mongo:7
-LODGEZILLA_TEST_MONGO_URI=mongodb://localhost:27017 pytest tests/test_booking_concurrency.py
+```sql
+EXCLUDE USING gist (property_id WITH =, stay WITH &&)
 ```
 
-One of them is a control: the old unconditional push, through the same threads,
-double-booked in all 15 rounds. CI runs these against a MongoDB service
-container.
+Postgres refuses to store a booking that overlaps another booking of the same
+listing, whichever code path writes it. `POST /bookings/reserve/{id}` does no
+availability check of its own; it inserts, and an overlap comes back from the
+database as SQLSTATE `23P01`, which the API answers with 409. A stay must be at
+least one night (a `CHECK` on the range): an empty range overlaps nothing, so a
+zero-night booking would block nobody and could be stored any number of times.
+
+The first version of this hit deadlocks. When many overlapping inserts race,
+each one waits inside the constraint check for another's uncommitted row, and
+Postgres has to cancel one (`40P01`). A retry did not fix it: under 24
+simultaneous callers all three attempts could deadlock again. So reserve now
+locks the listing's row first (`SELECT ... FOR NO KEY UPDATE`). Reservations
+for one listing take turns, other listings are not affected, and the exclusion
+constraint is still what turns the loser into a 409.
+
+`tests/test_booking_concurrency.py` releases 24 requests at the same moment,
+each with its own HTTP client and database connection:
+
+- One winner and 23 409s, in each of 15 rounds.
+- Overlapping ranges racing each other never leave two overlapping bookings.
+- 12 non-overlapping stays racing each other all succeed.
+- A control runs the obvious alternative, check for an overlap and then
+  insert, against a table without the constraint. It double booked in 450 of
+  450 rounds (30 runs of 15). If it ever stops, the harness is not racing
+  anything and the other results mean nothing, so the test fails.
+
+With the row lock, the whole file passed 30 runs in a row on a laptop. Before
+it, the overlapping-ranges test failed with a deadlock roughly one run in ten.
 
 Load testing:
 
@@ -194,14 +221,19 @@ All routes are prefixed `/api`. Locked routes require an
 | --- | --- | --- | --- |
 | `GET` | `/` | no | Health/landing string |
 | `POST` | `/auth/token` | no | Log in (JSON body: `name`, `password`), returns a JWT |
-| `POST` | `/auth/create` | no | Create a user |
-| `GET` | `/listings/list` | no | All properties |
+| `POST` | `/auth/create` | no | Create a user (409 if the name is taken) |
+| `GET` | `/listings/list?after=&limit=` | no | One page of properties (keyset pagination, see below) |
 | `GET` | `/listings/list/{user_id}` | no | Properties owned by one host |
 | `POST` | `/listings/add` | yes | Create a property |
 | `PUT` | `/listings/update/{property_id}` | yes | Update a property |
 | `DELETE` | `/listings/delete/{property_id}` | yes | Delete a property |
 | `GET` | `/bookings/search?destination=&from_date=&to_date=` | no | Properties free over the range |
-| `POST` | `/bookings/reserve/{property_id}` | yes | Reserve a property |
+| `POST` | `/bookings/reserve/{property_id}` | yes | Reserve a property (409 if any night is taken) |
+
+`/listings/list` returns `{"items": [...], "next_after": <id or null>}`, at
+most `limit` items (default 50, at most 200) in `property_id` order. Pass
+`next_after` back as `after` for the next page. Each page starts at a primary
+key lookup, unlike `OFFSET`, which reads and discards every earlier row.
 
 ---
 
@@ -219,7 +251,7 @@ Then, against a cluster with an nginx ingress controller and metrics-server:
 ```bash
 # Create the secret the backend Deployment expects (see secrets.example.yaml)
 kubectl create secret generic lodgezilla-secrets \
-  --from-literal=mongo-uri='<your mongo uri>' \
+  --from-literal=database-url='postgresql+psycopg://USER:PASSWORD@HOST:5432/lodgezilla' \
   --from-literal=jwt-secret-key="$(openssl rand -hex 32)"
 
 kubectl apply -f deployments/
@@ -228,7 +260,7 @@ kubectl apply -f deployments/
 | Manifest | Contents |
 | --- | --- |
 | `deploy_app.yaml` / `deploy_service.yaml` | Frontend Deployment + Service |
-| `deploy_backend.yaml` / `deploy_service_backend.yaml` | Backend Deployment + Service |
+| `deploy_backend.yaml` / `deploy_service_backend.yaml` | Backend Deployment (an init container runs the migrations) + Service |
 | `deploy_redis.yaml` | Redis Deployment + ClusterIP Service |
 | `ingress.yml` / `ingress_backend.yml` | Routes `/` to the UI and `/api` to the API |
 | `frontend-hpa.yaml` / `backend-hpa.yaml` | Autoscale 1 to 5 pods at 50% CPU |
@@ -245,13 +277,14 @@ public address.
 ```
 backend/
   app/
-    config/         settings.py (env-driven) + mongo_config.json
+    config/         settings.py (env-driven)
     data/           Inside Airbnb CSV exports
-    db.py           shared MongoDB + Redis clients, activity queue helpers
+    db.py           Postgres engine and per-request session, Redis activity queue
     main.py         FastAPI app, CORS, logging
-    model/          Pydantic models: Property, User
+    model/          tables.py (SQLAlchemy) and the Pydantic request models
     routes/         auth, listings, bookings, home
     util/           helpers and the queue-draining worker
+  migrations/       Alembic migrations
   tests/            pytest integration tests + locust script
   clean_and_ingest_data.py
   run.py
@@ -272,10 +305,11 @@ This began as a course project, and a few things are demo-grade:
 - **The JWT lives in React state only**, so a page refresh logs you out. There is
   no refresh-token flow, and no server-side revocation before a token's own
   30-minute expiry.
-- **`/listings/list` returns every property** with no pagination. The frontend
-  already paginates client-side (`TablePagination` in `HostPage.js`), but the
-  whole collection still crosses the wire on every load, which won't hold up
-  once there are enough listings for it to matter.
+- **Search is not paginated** and matches the destination with `ILIKE
+  '%...%'`, which no ordinary index can serve. A `pg_trgm` index would.
+- **Reservations for one listing are serialized** by the row lock. That is
+  fine for a lodging site, where one listing gets few bookings a minute, and
+  it is the price of having no deadlocks.
 - **A refused reservation is invisible in the UI.** The tourist page only logs a
   failed reservation to the console, so the new 409 reaches the browser but not
   the user.
@@ -297,8 +331,10 @@ This began as a course project, and a few things are demo-grade:
 - Login sends the name and password in a JSON body, not in the URL.
 - `PUT` and `DELETE` on a listing return 403 unless the caller is the host who
   created it. Both cases have tests.
-- Destination search escapes the input, so a search string is matched as text
-  and never as a regex.
+- Destination search escapes `%`, `_` and `\`, so a search string is matched
+  as text, never as a pattern. All queries are parameterized.
+- A new listing's host is taken from the token, not the request body, and an
+  update cannot change a listing's host or id.
 - The JWT secret, database URI and CORS origins come from the environment. The
   default secret is for local development only.
 
@@ -312,5 +348,5 @@ Built by [Anirudh Maiya](https://github.com/AnirudhMaiya),
 Listing data from [Inside Airbnb](http://insideairbnb.com/).
 
 After the course ended, Abhiram added the password hashing, the ownership
-checks, the offline test suite, CI, the nginx frontend image and the
-docker-compose setup.
+checks, the test suite, CI, the nginx frontend image, the docker-compose setup,
+the double-booking fix and the move from MongoDB to PostgreSQL.

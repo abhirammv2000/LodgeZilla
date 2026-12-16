@@ -5,12 +5,20 @@
 # is the missing middle step between "run each service by hand" and the K8s
 # manifests in deployments/.
 services:
-  mongo:
-    image: mongo:7
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: lodgezilla
+      POSTGRES_PASSWORD: postgres  # local only
     ports:
-      - "27017:27017"
+      - "5432:5432"
     volumes:
-      - mongo_data:/data/db
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d lodgezilla"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
 
   redis:
     image: redis:7-alpine
@@ -22,7 +30,7 @@ services:
     ports:
       - "8000:8000"
     environment:
-      MONGO_URI: mongodb://mongo:27017
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/lodgezilla
       REDIS_HOST: redis
       REDIS_PORT: 6379
       # Not a real secret: local-only, overridden by a real value (a K8s
@@ -30,9 +38,14 @@ services:
       # matters.
       JWT_SECRET_KEY: local-dev-only-secret
       CORS_ORIGINS: http://localhost:3000
+    # Bring the schema up to date before serving. Migrations are safe to run on every start:
+    # Alembic only applies the ones this database has not had yet.
+    command: sh -c "alembic upgrade head && python run.py"
     depends_on:
-      - mongo
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
 
   frontend:
     build:
@@ -49,4 +62,4 @@ services:
       - backend
 
 volumes:
-  mongo_data:
+  postgres_data:
