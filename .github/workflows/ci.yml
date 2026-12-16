@@ -9,11 +9,20 @@ jobs:
     name: Backend tests (Python 3.12)
     runs-on: ubuntu-latest
     services:
-      # Only the concurrency tests use this. Everything else runs on mongomock.
-      mongo:
-        image: mongo:7
+      # Every backend test runs against this. The exclusion constraint that stops double booking
+      # only exists in a real Postgres, so there is no in-memory stand-in.
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: lodgezilla_test
+          POSTGRES_PASSWORD: postgres
         ports:
-          - 27017:27017
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d lodgezilla_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v4
 
@@ -39,15 +48,13 @@ jobs:
         # Scoped to real bugs (unused imports, undefined names), not
         # pyupgrade/import-sorting preferences that would rewrite the
         # existing code's style; see ruff.toml.
-        run: ruff check app tests
+        run: ruff check app tests migrations
 
       - name: Run tests
         working-directory: backend
-        # conftest.py swaps in mongomock and fakeredis before the app is imported, so most tests
-        # need no services. The double-booking race tests need a real MongoDB, which is the
-        # service container above; without LODGEZILLA_TEST_MONGO_URI they are skipped.
+        # conftest.py rebuilds the schema from the migrations, so this also proves they run.
         env:
-          LODGEZILLA_TEST_MONGO_URI: mongodb://localhost:27017
+          LODGEZILLA_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/lodgezilla_test
         run: pytest -v
 
   frontend:

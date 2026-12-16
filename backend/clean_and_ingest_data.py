@@ -1,6 +1,11 @@
-"""One-off loader: cleans the Airbnb CSV exports and seeds MongoDB.
+"""One-off loader: cleans the Inside Airbnb CSV exports and seeds Postgres.
 
-Run from the `backend/` directory:  python clean_and_ingest_data.py
+Run from the `backend/` directory, after `alembic upgrade head`:  python clean_and_ingest_data.py
+
+Files are matched by prefix: listings-{city}.csv and reviews-{city}.csv. Every reviewer becomes an
+account with a random password that is printed nowhere, so create your own account through the
+UI's sign-up form to log in. Each account is randomly a host or a tourist, and every listing gets
+a random host.
 """
 import os
 import random
@@ -8,127 +13,137 @@ import time
 
 import emoji
 import pandas as pd
-import pymongo
 from bs4 import BeautifulSoup
+from sqlalchemy import insert, text
 
-from app.db import listing_collection, mongo_client, user_collection
+from app.db import engine
+from app.model.tables import ListingRow, ReviewRow, UserRow
 from app.util.utils import generate_password
 
-
-def parse_clean_add_listings_data(src_dir):
-    """
-    CSV files in src_dir must have a predefined naming format which is listings-{city}.csv
-    """
-    for file in os.listdir(src_dir):
-        if not file.lower().startswith('listings'):
-            continue
-        file_path = os.path.join(src_dir, file)
-        df = pd.read_csv(file_path)
-        df = df[df["id"].notna() & df["name"].notna()]
-        df["description"].fillna("", inplace=True)
-        df["price"].fillna(0, inplace=True)
-        df["neighborhood_overview"].fillna("", inplace=True)
-        df["neighbourhood_cleansed"].fillna("", inplace=True)
-
-        property_id = df["id"]
-        title = df["name"].str.replace("★[0-9.]+", "", regex=True).apply(lambda x: " ".join(" ".join(x.split("·")).split()))
-        rating = df["name"].str.extract("★([0-9.]+)").fillna(0).squeeze().apply(lambda x: float(x))
-        summary = df["description"].apply(lambda x: " ".join(x.split())) + " " + df["neighborhood_overview"].apply(lambda x: " ".join(x.split()))
-        summary = summary.apply(lambda x: BeautifulSoup(x, "html.parser").text)
-        price = df["price"].apply(lambda x: float(x.split("$")[1].replace(",", "")) if len(x) > 0 and "$" in x else float(x))
-        location = os.path.splitext(file)[0].split("-")[1] + (", " + df["neighbourhood_cleansed"] if not df["neighbourhood_cleansed"].empty else "")
-        booking_history = [[]] * len(df)
-        clean_df = pd.DataFrame({"property_id": property_id, "title": title, "rating": rating, "summary": summary,
-                                 "price": price, "location": location, "booking_history": booking_history})
-        data_dict = clean_df.to_dict(orient="records")
-        listing_collection.insert_many(data_dict)
-    return 1
+DATA_DIR = "app/data"
+BATCH = 5_000
 
 
-def parse_clean_add_user_data(src_dir):
-    """
-    CSV files in src_dir must have a predefined naming format which is reviews-{city}.csv
-    """
+def _csvs(prefix):
+    for name in sorted(os.listdir(DATA_DIR)):
+        if name.lower().startswith(prefix):
+            yield name, os.path.join(DATA_DIR, name)
 
-    for file in os.listdir(src_dir):
-        user_id_map = {}
-        batch_process = {}
-        records_= []
-        if not file.lower().startswith('reviews'):
-            continue
-        file_path = os.path.join(src_dir, file)
-        df = pd.read_csv(file_path)
-        df = df[df["listing_id"].notna() & df["reviewer_id"].notna() ]
-        df["comments"].fillna("", inplace=True)
 
-        df_user_id = df["reviewer_id"]
-        df_name = df["reviewer_name"]
-        df_listing_id = df["listing_id"]
-        df_comments = df["comments"]
-        df_comments = df_comments.apply(lambda x: BeautifulSoup(x, "html.parser").text)
-        for user_id_, name_, listing_id_, comments_ in zip(df_user_id, df_name, df_listing_id, df_comments):
-            comments_ = emoji.demojize(comments_.strip())
-            if user_id_ not in user_id_map:
-                record_ = {"user_id": user_id_, "password": generate_password(), "name": name_, "trips": {str(listing_id_): [comments_]}}
-                records_.append(record_)
-                user_id_map[user_id_] = 0
-            else:
-                if user_id_ not in batch_process:
-                    batch_process[user_id_] = {}
-                trip_ = "trips.{}".format(listing_id_)
+def _squash(text_value):
+    return " ".join(str(text_value).split())
 
-                if trip_ not in batch_process[user_id_]:
-                    batch_process[user_id_][trip_] = [comments_]
-                else:
-                    batch_process[user_id_][trip_].append(comments_)
 
-        user_collection.insert_many(records_)
-        if len(batch_process) == 0:
-            continue
-        bulk_write_updates = []
-        for user_id_, updates_ in batch_process.items():
-            where_clause = {"user_id": user_id_}
-            for k, v in updates_.items():
-                update_operation = {"$push": {k: {"$each": v}}}
-                bulk_write_updates.append(pymongo.UpdateOne(where_clause, update_operation))
-        result = user_collection.bulk_write(bulk_write_updates)
-    return 1
+def _price(value):
+    """'$1,234.00' -> 1234 whole dollars."""
+    value = str(value)
+    if "$" in value:
+        value = value.split("$")[1].replace(",", "")
+    try:
+        return int(round(float(value)))
+    except ValueError:
+        return 0
 
-def add_random_user_type():
-    # Find users without userType field
-    users_without_user_type = user_collection.find({"userType": {"$exists": False}})
 
-    # Iterate through each user and update with a random userType
-    for user in users_without_user_type:
-        random_user_type = random.choice(["host", "tourist"])
-        user_collection.update_one({"_id": user["_id"]}, {"$set": {"userType": random_user_type}})
-
-    print("User types randomly allocated for users without userType field.")
-    return
-
-def assign_hosts():
-    host_user_ids = [user["user_id"] for user in user_collection.find({"userType": "host"})]
-    if not host_user_ids:
-        print("No hosts available.")
-        return
-
-    # Give every property a randomly chosen host.
-    for property_doc in listing_collection.find():
-        listing_collection.update_one(
-            {"_id": property_doc["_id"]},
-            {"$set": {"host": random.choice(host_user_ids)}},
+def read_listings():
+    frames = []
+    for name, path in _csvs("listings"):
+        # ids as strings first: some are 18 digits, which a float64 column would round
+        df = pd.read_csv(path, dtype={"id": "string"})
+        df = df[df["id"].notna() & df["name"].notna()].copy()
+        for column in ("description", "neighborhood_overview", "neighbourhood_cleansed"):
+            df[column] = df[column].fillna("")
+        city = os.path.splitext(name)[0].split("-")[1]
+        frames.append(
+            pd.DataFrame(
+                {
+                    "property_id": df["id"].astype("int64"),
+                    "title": df["name"]
+                    .str.replace("★[0-9.]+", "", regex=True)
+                    .apply(lambda x: _squash(" ".join(x.split("·")))),
+                    "rating": df["name"].str.extract("★([0-9.]+)")[0].fillna(0).astype(float),
+                    "summary": (
+                        df["description"].apply(_squash)
+                        + " "
+                        + df["neighborhood_overview"].apply(_squash)
+                    ).apply(lambda x: BeautifulSoup(x, "html.parser").text),
+                    "price": df["price"].fillna(0).apply(_price),
+                    "location": city + ", " + df["neighbourhood_cleansed"],
+                }
+            )
         )
+    listings = pd.concat(frames).drop_duplicates("property_id")
+    return listings.to_dict(orient="records")
 
-    print("Hosts assigned to properties successfully.")
+
+def read_reviews(listing_ids):
+    """(users, reviews). Reviews of listings that were not loaded are dropped."""
+    users, reviews = {}, []
+    for _, path in _csvs("reviews"):
+        df = pd.read_csv(path, dtype={"listing_id": "string", "reviewer_id": "string"})
+        df = df[df["listing_id"].notna() & df["reviewer_id"].notna()]
+        df = df.fillna({"comments": "", "reviewer_name": "guest"})
+        for listing_id, reviewer_id, reviewer_name, comment in zip(
+            df["listing_id"].astype("int64"),
+            df["reviewer_id"].astype("int64"),
+            df["reviewer_name"],
+            df["comments"],
+        ):
+            if listing_id not in listing_ids:
+                continue
+            if reviewer_id not in users:
+                users[reviewer_id] = {
+                    "user_id": reviewer_id,
+                    # names are unique (login is by name) and reviewer names repeat
+                    "name": f"{reviewer_name} ({reviewer_id})",
+                    "password": generate_password(),
+                    "user_type": random.choice(["host", "tourist"]),
+                }
+            comment = BeautifulSoup(comment, "html.parser").text
+            reviews.append(
+                {
+                    "property_id": listing_id,
+                    "user_id": reviewer_id,
+                    "comment": emoji.demojize(comment.strip()),
+                }
+            )
+    return list(users.values()), reviews
+
+
+def _insert(connection, table, rows):
+    for i in range(0, len(rows), BATCH):
+        connection.execute(insert(table), rows[i : i + BATCH])
+
+
+def main():
+    started = time.time()
+    listings = read_listings()
+    users, reviews = read_reviews({row["property_id"] for row in listings})
+    hosts = [user["user_id"] for user in users if user["user_type"] == "host"]
+    if not hosts:
+        raise SystemExit("No reviewers to make hosts of; is app/data empty?")
+    for row in listings:
+        row["host"] = random.choice(hosts)
+
+    with engine.begin() as connection:
+        _insert(connection, UserRow, users)
+        _insert(connection, ListingRow, listings)
+        _insert(connection, ReviewRow, reviews)
+        # The seed rows carry their own ids, so move each id sequence past them; otherwise the
+        # next sign-up or new listing would be handed an id that is already taken.
+        for table, column in (("users", "user_id"), ("listings", "property_id")):
+            connection.execute(
+                text(
+                    f"SELECT setval(pg_get_serial_sequence('{table}', '{column}'),"
+                    f" (SELECT max({column}) FROM {table}))"
+                )
+            )
+
+    print(
+        f"{len(users):,} users, {len(listings):,} listings, {len(reviews):,} reviews"
+        f" in {time.time() - started:.1f}s"
+    )
 
 
 if __name__ == "__main__":
-    started = time.time()
-    data_folder = "app/data"
-    parse_clean_add_listings_data(data_folder)
-    parse_clean_add_user_data(data_folder)
-    add_random_user_type()
-    assign_hosts()
-    mongo_client.close()
-    print("time: {:.1f}s".format(time.time() - started))
-
+    main()

@@ -1,25 +1,17 @@
 """Application settings, resolved from environment variables.
 
-Nothing here carries a usable default for a secret: `MONGO_URI` falls back to a
-local mongod and `JWT_SECRET_KEY` to a development-only string, so a real
-deployment must set both explicitly.
+Nothing here carries a usable default for a secret: `DATABASE_URL` falls back to a local
+Postgres and `JWT_SECRET_KEY` to a development-only string, so a real deployment must set both.
 """
-import json
 import logging
 import os
 
-_CONFIG_DIR = os.path.dirname(__file__)
-
-# Collection/database names live in mongo_config.json so the ingest script and
-# the API cannot drift apart.
-with open(os.path.join(_CONFIG_DIR, "mongo_config.json")) as _f:
-    _mongo_config = json.load(_f)
-
-DATABASE_NAME = _mongo_config["database_name"]
-LISTING_COLLECTION_NAME = _mongo_config["listing_collection_name"]
-USER_COLLECTION_NAME = _mongo_config["user_collection_name"]
-
-MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
+DATABASE_URL = os.getenv(
+    "DATABASE_URL", "postgresql+psycopg://postgres:postgres@localhost:5432/lodgezilla"
+)
+# Connections each API process keeps open, and how many more it may open under load.
+DB_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "5"))
+DB_MAX_OVERFLOW = int(os.getenv("DB_MAX_OVERFLOW", "10"))
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "dev-only-insecure-secret")
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")

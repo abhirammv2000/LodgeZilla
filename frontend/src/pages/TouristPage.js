@@ -21,7 +21,8 @@ import { isTokenValid } from '../services/jwt';
 const TouristPage = () => {
   const [location, setLocation] = useState('');
   const [startDate, setStartDate] = useState(new Date());
-  const [endDate, setEndDate] = useState(new Date());
+  // A stay is at least one night, so check-out starts a day after check-in.
+  const [endDate, setEndDate] = useState(() => new Date(Date.now() + 24 * 60 * 60 * 1000));
   const [properties, setProperties] = useState([]);
   const [selectedProperty, setSelectedProperty] = useState(null);
   const [page, setPage] = useState(0);

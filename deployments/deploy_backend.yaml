@@ -12,6 +12,18 @@ spec:
       labels:
         app: backend
     spec:
+      # Brings the schema up to date before the API starts. Alembic takes a lock on its version
+      # table, so several replicas starting at once apply each migration only once.
+      initContainers:
+        - name: migrate
+          image: kush2106/backend_image:v3.0.0
+          command: ["alembic", "upgrade", "head"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lodgezilla-secrets
+                  key: database-url
       containers:
         - name: backend
           image: kush2106/backend_image:v3.0.0
@@ -19,11 +31,11 @@ spec:
           ports:
             - containerPort: 8000
           env:
-            - name: MONGO_URI
+            - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: lodgezilla-secrets
-                  key: mongo-uri
+                  key: database-url
             - name: JWT_SECRET_KEY
               valueFrom:
                 secretKeyRef:
