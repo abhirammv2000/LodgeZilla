@@ -12,6 +12,7 @@ import TableCell from '@mui/material/TableCell';
 import TablePagination from '@mui/material/TablePagination';
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
+import Alert from '@mui/material/Alert';
 import CancelIcon from '@mui/icons-material/Cancel';
 import LogoutButton from '../components/LogoutButton';
 import { fetchProperties, reserveProperty } from '../services/TouristApi';
@@ -25,6 +26,8 @@ const TouristPage = () => {
   const [endDate, setEndDate] = useState(() => new Date(Date.now() + 24 * 60 * 60 * 1000));
   const [properties, setProperties] = useState([]);
   const [selectedProperty, setSelectedProperty] = useState(null);
+  // the outcome of the last reservation, shown above the results
+  const [notice, setNotice] = useState(null);
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(5);
   const { jwtToken, logout } = useAuth();
@@ -69,6 +72,9 @@ const TouristPage = () => {
   };
 
   const handleReserve = async (propertyId) => {
+    const title = selectedProperty ? selectedProperty.title : 'the property';
+    const from = startDate.toISOString().split('T')[0];
+    const to = endDate.toISOString().split('T')[0];
     try {
       const propertyIdInt = parseInt(propertyId, 10)
       console.log("PropertyID", typeof(propertyId), typeof(propertyIdInt))
@@ -79,10 +85,20 @@ const TouristPage = () => {
         jwtToken
       );
       setSelectedProperty(null);
+      setNotice({ severity: 'success', text: `Booked ${title} from ${from} to ${to}.` });
       // Fetch properties again after reservation to update the list
       await handleSearch();
     } catch (error) {
       console.error('Error reserving property:', error.message);
+      setSelectedProperty(null);
+      setNotice({
+        severity: 'error',
+        text: error.status === 409
+          ? `Not booked: ${error.message}. The database refuses overlapping stays, so nothing was double booked.`
+          : `Not booked: ${error.message}`,
+      });
+      // another booking took those nights, so the list on screen is stale
+      if (error.status === 409) await handleSearch();
     }
   };
 
@@ -140,6 +156,11 @@ const TouristPage = () => {
       </div>
 
       <div>
+        {notice && (
+          <Alert severity={notice.severity} onClose={() => setNotice(null)} style={{ margin: '10px auto', maxWidth: '900px' }}>
+            {notice.text}
+          </Alert>
+        )}
         <h3>Available Properties</h3>
         {properties.length > 0 ? (
           <>

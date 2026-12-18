@@ -48,7 +48,14 @@ const reserveProperty = async (propertyId, startDate, endDate, jwtToken) => {
     });
 
     if (!response.ok) {
-      throw new Error(`API request failed with status ${response.status}`);
+      // keep the API's reason (for a 409, which nights are taken) so the page can show it
+      let detail = null;
+      try {
+        detail = (await response.json()).detail;
+      } catch (ignored) {}
+      const error = new Error(detail || `API request failed with status ${response.status}`);
+      error.status = response.status;
+      throw error;
     }
 
     const responseData = await response.json();

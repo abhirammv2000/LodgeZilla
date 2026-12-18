@@ -7,6 +7,15 @@ The stack is a FastAPI backend over PostgreSQL, a Create React App frontend, and
 Redis queue that carries an activity log to a worker. Kubernetes manifests for
 the whole thing live in [deployments/](deployments/).
 
+**Live demo:** https://lodgezilla.vercel.app
+
+Sign up as a tourist with any name, search Dallas for any dates, and book a
+stay. To see the double-booking guard, open the same listing in two tabs and
+reserve it in both: the second is refused by the database and the page says
+so. The frontend runs on Vercel, the API on Cloud Run and Postgres on Neon,
+loaded with 5,604 Dallas listings and 199,896 reviews. The API scales to
+zero, so the first search after a quiet spell takes a few seconds.
+
 ---
 
 ## Architecture
@@ -91,7 +100,7 @@ secret in source. See `backend/.env.example` and `frontend/.env.example`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `DATABASE_URL` | `postgresql+psycopg://postgres:postgres@localhost:5432/lodgezilla` | Postgres connection string (SQLAlchemy URL) |
+| `DATABASE_URL` | `postgresql+psycopg://postgres:postgres@localhost:5432/lodgezilla` | Postgres connection string. A plain `postgresql://` URL, as Neon or Cloud SQL give it, is read as psycopg 3 |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | `5` / `10` | Connections each API process keeps, and how many more it may open |
 | `JWT_SECRET_KEY` | `dev-only-insecure-secret` | Token signing key, **must** be overridden outside development |
 | `JWT_ALGORITHM` | `HS256` | Token signing algorithm |
@@ -270,6 +279,21 @@ Update the `image:` fields in the two Deployments to your own registry, and
 build the frontend image with `REACT_APP_API_BASE_URL` pointed at the API's
 public address.
 
+### The live demo
+
+The demo above runs without Kubernetes, on free tiers:
+
+- **Database:** a Neon Postgres project. `alembic upgrade head` and
+  `clean_and_ingest_data.py` ran against it from a laptop, which took about
+  2.5 minutes and left a 96 MB database.
+- **API:** the same `backend/Dockerfile` image on Cloud Run, with 0 to 2
+  instances. `DATABASE_URL` and `JWT_SECRET_KEY` come from Secret Manager,
+  and `CORS_ORIGINS` is the Vercel address only. Redis is not deployed; the
+  activity log is a side channel, so requests carry on without it.
+- **Frontend:** `frontend/` on Vercel, built with `REACT_APP_API_BASE_URL`
+  set to the Cloud Run URL. `frontend/vercel.json` sends every path to
+  `index.html`, so reloading `/tourist` does not 404.
+
 ---
 
 ## Project layout
@@ -306,13 +330,12 @@ This began as a course project, and a few things are demo-grade:
   no refresh-token flow, and no server-side revocation before a token's own
   30-minute expiry.
 - **Search is not paginated** and matches the destination with `ILIKE
-  '%...%'`, which no ordinary index can serve. A `pg_trgm` index would.
+  '%...%'`, which no ordinary index can serve. A `pg_trgm` index would. A
+  Dallas search returns every free listing, about 6 MB of JSON, which gzip
+  brings to 1.7 MB.
 - **Reservations for one listing are serialized** by the row lock. That is
   fine for a lodging site, where one listing gets few bookings a minute, and
   it is the price of having no deadlocks.
-- **A refused reservation is invisible in the UI.** The tourist page only logs a
-  failed reservation to the console, so the new 409 reaches the browser but not
-  the user.
 - **Frontend test coverage is minimal.** `HostPage.test.js` is the only
   frontend test. It covers that one page's data flow, not the rest of the UI.
 - **No rate limiting** on the login or signup routes.

@@ -9,6 +9,10 @@ import os
 DATABASE_URL = os.getenv(
     "DATABASE_URL", "postgresql+psycopg://postgres:postgres@localhost:5432/lodgezilla"
 )
+# Hosted Postgres (Neon, Cloud SQL, RDS) hands out plain postgresql:// URLs, which SQLAlchemy
+# would read as psycopg2. This app ships psycopg 3, so name that driver.
+if DATABASE_URL.startswith(("postgresql://", "postgres://")):
+    DATABASE_URL = "postgresql+psycopg://" + DATABASE_URL.split("://", 1)[1]
 # Connections each API process keeps open, and how many more it may open under load.
 DB_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "5"))
 DB_MAX_OVERFLOW = int(os.getenv("DB_MAX_OVERFLOW", "10"))
